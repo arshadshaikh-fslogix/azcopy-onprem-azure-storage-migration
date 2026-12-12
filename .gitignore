@@ -1,0 +1,8 @@
+# AzCopy runtime output and local tooling
+azcopy.exe
+azcopy-logs/
+**/azcopy-logs/
+**/plans/
+*.log
+upload-report-*.txt
+download-report-*.txt
