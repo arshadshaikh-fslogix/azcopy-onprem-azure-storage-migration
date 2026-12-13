@@ -1,34 +1,42 @@
-<#
+﻿<#
 .SYNOPSIS
-  Uploads a local folder to an Azure Blob container using AzCopy.
-  Optimized for speed, with automatic retries, validation, logging and a final report.
+  Uploads a local or UNC folder to an Azure Blob container with AzCopy, using a time-bound SAS URL.
+  Tuned for large transfers: parallelism, automatic retries, MD5 stored per file, final report.
 
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File .\azcopy-upload.ps1
-  (the script asks for the source folder and the upload link)
+  .\azcopy-upload.ps1 -SourcePath "E:\FSLogix_Profiles"
+  (the script asks for the container SAS URL with hidden input)
 
 .EXAMPLE
-  .\azcopy-upload.ps1 -SourcePath "D:\Data" -Concurrency 64 -CapMbps 300
+  .\azcopy-upload.ps1 -SourcePath "E:\FSLogix_Profiles" -CapMbps 300 -Concurrency 32
+
+.EXAMPLE
+  .\azcopy-upload.ps1 -SourcePath "E:\FSLogix_Profiles" -DryRun
+  Lists what would be uploaded. Nothing is transferred.
 
 .NOTES
-  - azcopy.exe must be in the SAME folder as this script (or use -AzCopyPath).
+  - azcopy.exe must be in the SAME folder as this script, on PATH, or passed with -AzCopyPath.
   - Only outbound HTTPS (TCP 443) to <account>.blob.core.windows.net is required.
-  - Safe to run again at any time: files already uploaded are skipped.
-  - A report (upload-report-<date>.txt) is saved in the log folder when the script ends.
+  - Safe to run again at any time: files already uploaded are skipped (--overwrite=false).
+  - The SAS needs permissions r a c w (Read, Add, Create, Write). List and Delete are not needed.
+  - The SAS token is never written to disk. A report is saved in the log folder.
 #>
 
 param(
     [string]$SourcePath,
-    [string]$DestinationUrl,          # Container URL with SAS token. If omitted, it is requested (hidden input)
+    [string]$DestinationUrl,          # Container URL with SAS token. If omitted it is requested (hidden input)
     [string]$AzCopyPath,
 
     [int]$Concurrency = 64,           # parallel transfers (32 for ~100-500 Mbps, 64-128 for 1 Gbps+)
-    [int]$BlockSizeMB = 16,           # block size (16-32 is good for large files)
+    [int]$BlockSizeMB = 16,           # block size (16-32 is good for large files such as VHDX)
     [int]$BufferGB    = 2,            # RAM used as buffer (lower it on servers with little memory)
     [int]$CapMbps     = 0,            # bandwidth cap in Mbps (0 = unlimited)
-    [switch]$SkipMd5,                 # skip MD5 calculation at the source (faster, less validation)
-    [switch]$SkipInventory,           # do not count files/size of the source folder for the report
+    [string]$ExcludePattern,          # AzCopy --exclude-pattern, e.g. "*.lock;*.tmp"
+    [switch]$SkipMd5,                 # skip MD5 at the source (faster, but the download cannot validate it)
+    [switch]$SkipInventory,           # do not count source files/size for the report
+    [switch]$DryRun,                  # list what would be uploaded, transfer nothing
 
+    [int]$MinSasHours = 2,            # warn when the SAS has less than this many hours left
     [int]$MaxRetries = 5,             # how many times the job is re-run if it ends with failures
     [int]$RetryDelaySeconds = 60,
     [string]$LogDir                   # default: azcopy-logs folder next to the script
@@ -63,28 +71,58 @@ function Invoke-AzCopyText([string[]]$CmdArgs) {
     catch { return "(could not run azcopy: $($_.Exception.Message))" }
     finally { $ErrorActionPreference = $old }
 }
+function Sum-Prop($items, [string]$prop) {
+    $vals = @($items | Where-Object { $null -ne $_.$prop } | ForEach-Object { $_.$prop })
+    if ($vals.Count -eq 0) { return $null }
+    return ($vals | Measure-Object -Sum).Sum
+}
+# Reads the start (st) and expiry (se) of a SAS URL and refuses to run with an expired token.
+function Test-SasWindow([string]$Url, [int]$MinHours) {
+    $pairs = ([uri]$Url).Query.TrimStart('?').Split('&')
+    $v = @{}
+    foreach ($p in $pairs) { $kv = $p.Split('=', 2); if ($kv.Count -eq 2) { $v[$kv[0]] = [uri]::UnescapeDataString($kv[1]) } }
+    $style = [Globalization.DateTimeStyles]::AssumeUniversal
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $now = [datetimeoffset]::UtcNow
+    if ($v['st']) {
+        $st = [datetimeoffset]::MinValue
+        if ([datetimeoffset]::TryParse($v['st'], $inv, $style, [ref]$st) -and $st -gt $now) {
+            Write-Warning ("The SAS is not valid yet (starts {0:u}). Requests fail with 403 until then." -f $st.UtcDateTime)
+        }
+    }
+    if (-not $v['se']) { Write-Warning "No expiry (se=) found in the SAS; its lifetime cannot be checked."; return }
+    $exp = [datetimeoffset]::MinValue
+    if (-not [datetimeoffset]::TryParse($v['se'], $inv, $style, [ref]$exp)) { Write-Warning "Could not read the SAS expiry '$($v['se'])'."; return }
+    $left = $exp - $now
+    if ($left.TotalSeconds -le 0) { throw ("The SAS token expired at {0:u}. Ask for a new one." -f $exp.UtcDateTime) }
+    Write-Host ("SAS expires:  {0:u}  ({1} remaining)" -f $exp.UtcDateTime, (Format-Span $left))
+    if ($left.TotalHours -lt $MinHours) {
+        Write-Warning "Less than $MinHours hour(s) left on the SAS. A long transfer may be cut off; request a longer-lived token."
+    }
+}
 
 # --- Locate AzCopy ---
 if (-not $AzCopyPath) {
     $local = Join-Path $ScriptDir "azcopy.exe"
     if (Test-Path $local) { $AzCopyPath = $local }
     elseif (Get-Command azcopy -ErrorAction SilentlyContinue) { $AzCopyPath = (Get-Command azcopy).Source }
-    else { throw "azcopy.exe not found. Place it in the same folder as this script." }
+    else { throw "azcopy.exe not found. Place it in the same folder as this script or add it to PATH." }
 }
 
 # --- Source and destination ---
-if (-not $SourcePath) { $SourcePath = Read-Host "Enter the full path of the folder to upload (example: D:\Data)" }
+if (-not $SourcePath) { $SourcePath = Read-Host "Enter the full path of the folder to upload (example: E:\FSLogix_Profiles)" }
 $SourcePath = $SourcePath.Trim('"').TrimEnd('\')
 if (-not (Test-Path $SourcePath)) { throw "Source folder not found: $SourcePath" }
 
 if (-not $DestinationUrl) {
-    $secure = Read-Host "Paste the upload link we sent you (nothing will appear on screen)" -AsSecureString
+    $secure = Read-Host "Paste the container SAS URL (nothing will appear on screen)" -AsSecureString
     $DestinationUrl = [System.Net.NetworkCredential]::new("", $secure).Password
 }
 if ($DestinationUrl -notmatch '^https://[^/]+\.blob\.core\.windows\.net/') {
-    throw "The destination URL does not look valid. Please paste the full link again."
+    throw "The destination URL does not look valid. Paste the full container URL again, including the token after '?'."
 }
-$destDisplay = $DestinationUrl.Split('?')[0]   # never write the SAS token anywhere
+$destDisplay = $DestinationUrl.Split('?')[0]   # the SAS token is never written anywhere
+Test-SasWindow -Url $DestinationUrl -MinHours $MinSasHours
 
 # --- Performance tuning ---
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
@@ -103,12 +141,21 @@ $azArgs = @(
 )
 if (-not $SkipMd5) { $azArgs += "--put-md5" }
 if ($CapMbps -gt 0) { $azArgs += @("--cap-mbps", "$CapMbps") }
+if ($ExcludePattern) { $azArgs += @("--exclude-pattern", $ExcludePattern) }
 
 Write-Host ""
 Write-Host "Source:       $SourcePath"
-Write-Host "Concurrency:  $Concurrency | Block size: $BlockSizeMB MB | Speed cap: $(if ($CapMbps) { "$CapMbps Mbps" } else { 'none' })"
+Write-Host "Destination:  $destDisplay"
+Write-Host "Concurrency:  $Concurrency | Block size: $BlockSizeMB MB | Speed cap: $(if ($CapMbps) { "$CapMbps Mbps" } else { 'none' }) | MD5: $(if ($SkipMd5) { 'off' } else { 'on' })"
 Write-Host "Logs:         $LogDir"
 Write-Host ""
+
+if ($DryRun) {
+    Write-Host "DRY RUN: AzCopy lists what it would upload. Nothing is transferred." -ForegroundColor Yellow
+    $dryArgs = $azArgs + "--dry-run"
+    & $AzCopyPath @dryArgs
+    exit $LASTEXITCODE
+}
 
 # --- Run with retries ---
 $runStart = Get-Date
@@ -123,7 +170,7 @@ for ($attempt = 1; $attempt -le $MaxRetries -and -not $success; $attempt++) {
     $code = $LASTEXITCODE
     $t1 = Get-Date
 
-    # find the job that this attempt created, then ask AzCopy for its summary
+    # find the job this attempt created, then ask AzCopy for its summary
     $newLog = Get-ChildItem -Path $LogDir -Filter "*.log" -ErrorAction SilentlyContinue |
         Where-Object { $before -notcontains $_.Name -and $_.Name -notlike "*scanning*" } |
         Sort-Object LastWriteTime -Descending | Select-Object -First 1
@@ -157,6 +204,8 @@ for ($attempt = 1; $attempt -le $MaxRetries -and -not $success; $attempt++) {
         if ($attempt -lt $MaxRetries) {
             Write-Host "Retrying in $RetryDelaySeconds seconds (files already uploaded will be skipped)..."
             Start-Sleep -Seconds $RetryDelaySeconds
+            try { Test-SasWindow -Url $DestinationUrl -MinHours 0 }   # stop retrying if the SAS has expired
+            catch { Write-Warning $_.Exception.Message; break }
         }
     }
 }
@@ -174,11 +223,6 @@ if (-not $SkipInventory) {
     $inventory = [pscustomobject]@{ Files = [int64]$m.Count; Bytes = [int64]$m.Sum }
 }
 
-function Sum-Prop($items, [string]$prop) {
-    $vals = @($items | Where-Object { $null -ne $_.$prop } | ForEach-Object { $_.$prop })
-    if ($vals.Count -eq 0) { return $null }
-    return ($vals | Measure-Object -Sum).Sum
-}
 $totCompleted = Sum-Prop $attempts "Completed"
 $totFailed    = Sum-Prop $attempts "Failed"
 $totBytes     = Sum-Prop $attempts "Bytes"
@@ -206,7 +250,7 @@ $r.Add("Started:          $($runStart.ToString('yyyy-MM-dd HH:mm:ss'))")
 $r.Add("Finished:         $($runEnd.ToString('yyyy-MM-dd HH:mm:ss'))")
 $r.Add("Total elapsed:    $(Format-Span ($runEnd - $runStart))  (transfer time $(Format-Span ([TimeSpan]::FromSeconds($xferSeconds))))")
 $r.Add("Attempts used:    $($attempts.Count) of $MaxRetries")
-if ($inventory) { $r.Add("Source inventory: $($inventory.Files) files, $(Format-Size $inventory.Bytes)") }
+if ($inventory) { $r.Add("Source inventory: $($inventory.Files) files, $(Format-Size $inventory.Bytes) ($($inventory.Bytes) bytes)") }
 if ($null -ne $totCompleted) { $r.Add("Files uploaded in this run (all attempts): $totCompleted") }
 if ($null -ne $totFailed)    { $r.Add("Files failed in the last attempt:          $($lastAttempt.Failed)") }
 if ($null -ne $totBytes)     { $r.Add("Data uploaded in this run: $(Format-Size $totBytes)") }
@@ -244,12 +288,12 @@ Write-Host ""
 if ($finalOk) {
     Write-Host ("COMPLETED successfully in {0}." -f (Format-Span $elapsed)) -ForegroundColor Green
     Write-Host "Report saved to: $reportPath"
-    Write-Host "Please send us that report file."
+    Write-Host "Keep this report as the transfer record and share it with the receiving team."
     exit 0
 }
 else {
     Write-Host "FAILED after $($attempts.Count) attempt(s)." -ForegroundColor Red
     Write-Host "Report saved to: $reportPath"
-    Write-Host "Please send us the report file and the logs from: $LogDir"
+    Write-Host "Keep the report and the logs from: $LogDir"
     exit 1
 }

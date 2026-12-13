@@ -1,8 +1,16 @@
-# AzCopy runtime output and local tooling
+﻿# AzCopy runtime output and local tooling
 azcopy.exe
+azcopy_windows_*/
 azcopy-logs/
 **/azcopy-logs/
 **/plans/
 *.log
 upload-report-*.txt
 download-report-*.txt
+
+# Never commit SAS URLs, keys or tokens
+*.sas
+*sas-url*
+*.url
+.env
+secrets.*
